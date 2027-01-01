@@ -1,0 +1,134 @@
+name: Windows SSH
+
+# Builds and tests windows-ssh/ only. A merge to main publishes a release
+# when windows-ssh/Cargo.toml has a version that is not released yet.
+
+on:
+  push:
+    branches: [main, 'feature/windows**', 'fix/windows**']
+    paths: ['windows-ssh/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    working-directory: windows-ssh
+
+jobs:
+  engine:
+    name: Engine against OpenSSH
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            windows-ssh/target
+          key: engine-${{ hashFiles('windows-ssh/Cargo.lock') }}
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Build the test programs
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: |
+          cargo build --locked --release --example cli
+          sudo apt-get install -y -q openssh-server iproute2 > /dev/null
+          git clone -q --depth 1 https://github.com/ambrop72/badvpn.git /tmp/badvpn
+          cmake -S /tmp/badvpn -B /tmp/badvpn/build -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 > /dev/null
+          make -C /tmp/badvpn/build > /dev/null 2>&1
+      - name: End-to-end test
+        run: sudo UDPGW=/tmp/badvpn/build/udpgw/badvpn-udpgw python3 tests/live.py
+
+  windows:
+    name: Build and test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The server editions of Windows 10 and Windows 11.
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            windows-ssh/target
+          key: ${{ matrix.os }}-${{ hashFiles('windows-ssh/Cargo.lock') }}
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked --release --bins --examples
+      - name: Collect files
+        shell: bash
+        run: |
+          mkdir -p dist try
+          cp target/release/hesam-void-ssh.exe assets/wintun/wintun.dll README.md dist/
+          cp assets/wintun/LICENSE.txt dist/wintun-license.txt
+          cp dist/*.exe dist/*.dll target/release/examples/{cli,server}.exe try/
+          ls -la dist
+      - name: Test routes, leaks, kill switch and crash
+        run: |
+          python -m pip install -q pillow
+          python tests/windows.py try
+      - name: Keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-${{ matrix.os }}
+          path: windows-ssh/screenshots
+          if-no-files-found: ignore
+      - name: Upload the app
+        if: matrix.os == 'windows-2025'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hesam-void-ssh-windows
+          path: windows-ssh/dist
+          if-no-files-found: error
+
+  release:
+    name: Publish versioned release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [engine, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: hesam-void-ssh-windows
+          path: windows-ssh/hesam-void-ssh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          tag="win-v$version"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released."
+            exit 0
+          fi
+          zip -r "hesam-void-ssh-windows.zip" hesam-void-ssh
+          sha256sum hesam-void-ssh-windows.zip > SHA256SUMS.txt
+          # Never "latest": that link belongs to the Android app.
+          gh release create "$tag" hesam-void-ssh-windows.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --latest=false \
+            --title "Hesam Void SSH for Windows $version" --notes-file RELEASE.md
